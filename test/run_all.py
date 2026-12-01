@@ -44,6 +44,8 @@ RUNS = []
 if NODE:
     RUNS.append(("selftest.mjs（插件契约 + 无损 JSON 校验）", node_script("selftest.mjs"), {}))
     RUNS.append(("verify_installed.mjs（校验已安装产物）", node_script("verify_installed.mjs"), {}))
+    RUNS.append(("verify_index_v04.mjs（v0.4 Node 层：归一 / must_confirm / 端到端）",
+                 node_script("verify_index_v04.mjs"), {}))
 RUNS += [
     ("symbolic_cases.py（精确路径）", [PY, os.path.join(HERE, "symbolic_cases.py")], {}),
     ("symbolic_cases.py（强制降级路径）", [PY, os.path.join(HERE, "symbolic_cases.py")],
@@ -55,6 +57,10 @@ RUNS += [
     ("viz_cases.py（当前解释器）", [PY, os.path.join(HERE, "viz_cases.py")], {}),
     ("vision_cases.py（第二读者链路：json_object / 整理重试 / 绝不留丢转写）",
      [PY, os.path.join(HERE, "vision_cases.py")], {}),
+    ("verify_v04.py（v0.4 读图链路：审计 / 证据图 / OCR 降级）",
+     [PY, os.path.join(HERE, "verify_v04.py")], {}),
+    ("verify_vision_degrade.py（vision.py 无 key 降级）",
+     [PY, os.path.join(HERE, "verify_vision_degrade.py")], {}),
 ]
 if PY_NOMPL:
     RUNS.append(("figure_cases.py（无 matplotlib 的解释器 → Pillow 降级）",

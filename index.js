@@ -317,14 +317,155 @@ async function visionReview(path, options = {}) {
   }
 }
 
+// --------------------------------------------------------------------------
+// v0.4 读图链路：审计归一、bbox 证据、must_confirm 汇总
+// --------------------------------------------------------------------------
+const SEVERITY_RANK = { high: 0, warn: 1, info: 2 }
+
+/**
+ * `second_reader` 的兼容归一。
+ *
+ * 0.3.x 只有 true/false；v0.4 改成三态字符串，缺省为 `audit` —— 弱模型只当「举手的
+ * 审计员」，不再产出 given，读错也就污染不了答案（方案第 3 节）。
+ */
+export function normalizeSecondReader(value) {
+  if (value === true) return 'transcribe'
+  if (value === false) return 'off'
+  if (value === null || value === undefined) return 'audit'
+  const mode = String(value).trim().toLowerCase()
+  if (mode === 'off' || mode === 'none' || mode === 'false' || mode === '0') return 'off'
+  if (mode === 'transcribe' || mode === 'transcription' || mode === 'on' || mode === 'true') {
+    return 'transcribe'
+  }
+  return 'audit'
+}
+
+/** bbox 规整：只认 4 个数字，夹到 0–1；完全在图外或零面积返回 null。 */
+function normalizeBBox(raw) {
+  if (!Array.isArray(raw) || raw.length < 4) return null
+  const numbers = raw.slice(0, 4).map((value) => Number(value))
+  if (numbers.some((value) => !Number.isFinite(value))) return null
+  const x0 = Math.min(numbers[0], numbers[2])
+  const x1 = Math.max(numbers[0], numbers[2])
+  const y0 = Math.min(numbers[1], numbers[3])
+  const y1 = Math.max(numbers[1], numbers[3])
+  const box = [x0, y0, x1, y1].map((value) => Math.min(1, Math.max(0, value)))
+  if (box[2] - box[0] < 0.002 || box[3] - box[1] < 0.002) return null
+  return box.map((value) => Number(value.toFixed(4)))
+}
+
+/** 一条 flag 的 bbox：`at` 既可能是单个 bbox，也可能是 bbox 数组。 */
+function flagBoxes(flag) {
+  const at = flag?.at
+  if (!Array.isArray(at)) return []
+  if (at.length >= 4 && at.every((value) => typeof value === 'number')) return [at]
+  return at.filter((item) => Array.isArray(item))
+}
+
+/**
+ * 证据图条目：先放审计/规则报出的可疑点（红/橙/黄），再放文本位置（绿）。
+ * 同一个框只保留先来的那条——可疑点的颜色信息比「这是哪块文字」更重要。
+ */
+export function collectBBoxItems({ transcription, audit } = {}) {
+  const items = []
+  const seen = new Set()
+  const push = (bbox, label, color) => {
+    const box = normalizeBBox(bbox)
+    if (!box) return
+    const key = box.join(',')
+    if (seen.has(key)) return
+    seen.add(key)
+    items.push({ bbox: box, label: String(label ?? '').slice(0, 60), color })
+  }
+
+  for (const flag of audit?.flags ?? []) {
+    const type = String(flag?.type ?? '')
+    if (!type) continue
+    const color =
+      type === 'missing_arrow' ? 'orange' : type === 'angle_ambiguity' ? 'yellow' : 'red'
+    const value = flag?.value === undefined || flag?.value === null ? '' : ` ${flag.value}`
+    for (const box of flagBoxes(flag)) push(box, `flag: ${type}${value}`, color)
+  }
+
+  for (const text of transcription?.texts ?? []) {
+    push(text?.bbox, `${text?.id ?? 't'}：${text?.text ?? ''}`, 'green')
+  }
+  for (const quantity of transcription?.quantities ?? []) {
+    const label = `${quantity?.symbol ?? 'q'}：${quantity?.value ?? ''} ${quantity?.unit ?? ''}`.trim()
+    push(quantity?.bbox, label, 'green')
+  }
+
+  return items
+}
+
+/**
+ * `must_confirm` 汇总：规则审计 + 低置信 + 不可读，去重后按严重程度排序。
+ *
+ * 排序规则（方案 7.3）：high（疑似归属错误、疑似补全）→ warn（角度、缺证据）
+ * → info（低置信）。同级保持生成顺序。
+ */
+export function buildMustConfirm({ transcription, audit, rules } = {}) {
+  const items = []
+  const seen = new Set()
+  const push = (item) => {
+    const field = String(item?.field ?? '')
+    const question = String(item?.question ?? '')
+    if (!question) return
+    const key = `${field}|${question}`
+    if (seen.has(key)) return
+    seen.add(key)
+    const severity =
+      item?.severity === 'high' || item?.severity === 'info' ? item.severity : 'warn'
+    items.push({ field, question, evidence: String(item?.evidence ?? ''), severity })
+  }
+
+  for (const item of rules?.must_confirm ?? []) push(item)
+
+  for (const item of transcription?.low_confidence ?? []) {
+    const field = String(item?.field ?? '低置信字段')
+    const at = item?.at ? `（位置 ${item.at}）` : ''
+    const why = item?.why ? `，原因：${item.why}` : ''
+    push({
+      field,
+      question: `请确认：${field}${at}${why}`,
+      evidence: 'low_confidence',
+      severity: 'info',
+    })
+  }
+  for (const item of transcription?.unreadable ?? []) {
+    const at = String(item?.at ?? '看不清的区域')
+    push({
+      field: 'unreadable',
+      question: `请确认：${at} 是否遮挡了条件`,
+      evidence: 'unreadable',
+      severity: 'warn',
+    })
+  }
+  for (const item of audit?.unreadable ?? []) {
+    const at = String(item?.at ?? '')
+    const note = String(item?.note ?? '')
+    push({
+      field: 'audit.unreadable',
+      question: `审计员看不清：${at}${note ? `（${note}）` : ''}`,
+      evidence: 'audit.unreadable',
+      severity: 'warn',
+    })
+  }
+
+  return items.sort((a, b) => (SEVERITY_RANK[a.severity] ?? 1) - (SEVERITY_RANK[b.severity] ?? 1))
+}
+
 function registerTools(ctx) {
-  // 1) 读题：预处理 + 可选的独立第二读者转写
+  // 1) 读题：预处理 + 审计（默认）/ 第二读者转写（兼容）+ 证据图
   ctx.tools.register(defineTool({
     name: 'mech_read_problem',
     description:
       '读一张题目图片（**任意学科**：力学/数学/电路/热力学/化学/统计图表/表格/多栏试卷，手写或印刷）：' +
-      '先做预处理（自动转正、去倾斜、增强、放大、一页多题分栏），再可选调用**独立视觉模型**做第二次转写，' +
+      '先做预处理（自动转正、去倾斜、增强、放大、一页多题分栏），再用**弱视觉模型做审计**（只报可疑点、不产出结论），' +
+      '并自动跑确定性规则（重复值、缺证据、缺单位、角度未定、OCR 数字差集），生成 `must_confirm` 与 bbox 证据图。' +
       '返回结构化题面（学科、题面 LaTeX、已知、所求、图中要素、表格、公式、低置信字段、看不清的地方）。' +
+      '**使用约定（v0.4）**：调用后先看 `must_confirm` 与 `annotation_path` 指向的证据图，逐项确认后再解题；' +
+      '`must_confirm` 非空时不得直接引用任何 `quantities`。' +
       '学生发来图片后应优先调用本工具，而不是直接凭记忆读题；数值看不清时用 ops 里的 zoom 放大再看，' +
       '读法有疑问时再用 mech_verify_reading 出对照图核对。',
     parameters: {
@@ -340,8 +481,17 @@ function registerTools(ctx) {
           '看不清的浅色扫描件用 {"op":"enhance_text"} 或 {"op":"binarize"}。',
       },
       split: { type: 'json', description: '一页多题时分栏：{"count":3,"axis":"y","overlap":0.05}，或 {"mode":"auto"} 按空白自动切分' },
-      second_reader: { type: 'boolean', description: '是否调用独立视觉模型做第二次转写，默认 true（需要已配视觉引擎 key；失败会降级为仅由我自己读图，如实说明）' },
-      prompt: { type: 'string', description: '自定义转写提示词（覆盖默认的结构化转写提示）' },
+      second_reader: {
+        type: 'string',
+        description:
+          '弱模型角色：audit（默认，只做审计、只报 flags）/ transcribe（0.3.x 旧行为：产出完整转写）/ off（不调用弱模型）；' +
+          '兼容旧写法 true → transcribe、false → off',
+      },
+      audit_provider: { type: 'string', description: '指定审计用的视觉引擎（siliconflow-qwen / zhipu-glm / deepseek / sensenova / gemini）' },
+      ocr: { type: 'string', description: 'OCR 数值白名单：auto（默认，缺 tesseract 自动跳过）/ on / off' },
+      annotation: { type: 'boolean', description: '是否生成 bbox 证据图（annotation_path），默认 true' },
+      questions: { type: 'json', description: '自定义审计问题清单（字符串数组），覆盖内置的 6 条固定问题' },
+      prompt: { type: 'string', description: '自定义转写提示词（仅 second_reader=transcribe 时生效）' },
     },
     timeoutMs: 300000,
     output: { schema: { type: 'json' }, render: (_args, value) => contentFrom(value, value.summary) },
@@ -370,9 +520,26 @@ function registerTools(ctx) {
         .map((item) => item.path)
         .filter((path) => path !== main)
 
-      let transcription
-      let visionError
-      if (args.second_reader !== false) {
+      const mode = normalizeSecondReader(args.second_reader)
+
+      // 2) 审计：弱模型只回答封闭问题，不产出 given / quantities
+      let audit = null
+      let auditError = null
+      if (mode === 'audit') {
+        const auditSpec = { images: [main], task: 'audit', timeout: 180 }
+        if (args.audit_provider) auditSpec.provider = args.audit_provider
+        if (Array.isArray(args.questions) && args.questions.length) auditSpec.questions = args.questions
+        try {
+          audit = await runScript('vision.py', auditSpec, { timeoutMs: 240000 })
+        } catch (error) {
+          auditError = String(error?.message ?? error)
+        }
+      }
+
+      // 3) 旧行为：完整第二读者转写（second_reader=transcribe 时才跑）
+      let transcription = null
+      let visionError = null
+      if (mode === 'transcribe') {
         try {
           const visionSpec = { src: [main, ...pieces], timeout: 240 }
           if (args.prompt) visionSpec.prompt = args.prompt
@@ -382,51 +549,169 @@ function registerTools(ctx) {
         }
       }
 
+      // 4) OCR 数值白名单（可选；缺 tesseract 时脚本自己跳过，不阻断）
+      let ocr = null
+      if (args.ocr !== 'off') {
+        try {
+          ocr = await runScript('ocr_whitelist.py', { src: main }, { timeoutMs: 120000 })
+        } catch (error) {
+          ocr = { ok: false, skipped: true, items: [], reason: String(error?.message ?? error) }
+        }
+      }
+
+      // 5) 确定性规则审计（合并弱模型报的 flags）
+      let rules = null
+      let rulesError = null
+      try {
+        rules = await runScript('audit.py', {
+          transcription: transcription?.transcription ?? null,
+          flags: audit?.flags ?? [],
+          ocr: ocr?.ok === true && !ocr?.skipped ? ocr.items : null,
+          questions: args.questions ?? null,
+        }, { timeoutMs: 60000 })
+      } catch (error) {
+        rulesError = String(error?.message ?? error)
+      }
+
+      // 6) must_confirm 汇总并置顶
+      const mustConfirm = buildMustConfirm({ transcription, audit, rules })
+
+      // 7) 证据图：把 bbox 画回 main，主模型看图就能核对每个数值的位置
+      let annotationPath = null
+      const bboxItems = collectBBoxItems({ transcription, audit })
+      if (args.annotation !== false && bboxItems.length) {
+        try {
+          const annotated = await runScript('reproject.py', {
+            src: main,
+            items: bboxItems,
+            out: join(outDir, `${base}-annotated.png`),
+            legend: true,
+            transform: pre.transform ?? null,
+          }, { timeoutMs: 120000 })
+          annotationPath = annotated.out ?? null
+        } catch {
+          annotationPath = null
+        }
+      }
+
       const { image, note } = await saveImageRef(ctx, main)
-      // 第二张图内联在同一次结果里：转正方向像素判不出来时，一眼就能确认
-      let extraImage
-      let extraImageNote
+
+      // 第二张（及以上）图内联在同一次结果里：主模型看证据图即可核对位置
+      const extraImages = []
+      let annotationNote = null
+      if (annotationPath) {
+        const saved = await saveImageRef(ctx, annotationPath)
+        if (saved.image) {
+          extraImages.push({
+            image: saved.image,
+            note: '证据图：框=位置证据（绿=高置信、黄=角度/低置信、橙=无箭头、红=规则报可疑），编号对应右侧图例',
+          })
+        } else if (saved.note) {
+          annotationNote = saved.note
+        }
+      }
       if (orientSheet) {
         const savedSheet = await saveImageRef(ctx, orientSheet.path)
-        extraImage = savedSheet.image
-        extraImageNote = savedSheet.image
-          ? '方向候选对照图：文字被判定为竖排（像素判方向对「横排/竖排」可靠，对「转 +90 还是 -90」'
-            + '不可靠——两候选统计量只差 9%），故把两个候选都给你。主图用的是第一格（rotate +90）；'
-            + '若另一格才是正的，再加 ops:[{"op":"rotate","degrees":180}]。'
-          : `方向候选对照图未能内联（${savedSheet.note ?? '未知原因'}），请按路径 ${orientSheet.path} 查看。`
+        if (savedSheet.image) {
+          extraImages.push({
+            image: savedSheet.image,
+            note: '方向候选对照图：文字被判定为竖排（像素判方向对「横排/竖排」可靠，对「转 +90 还是 -90」'
+              + '不可靠——两候选统计量只差 9%），故把两个候选都给你。主图用的是第一格（rotate +90）；'
+              + '若另一格才是正的，再加 ops:[{"op":"rotate","degrees":180}]。',
+          })
+        }
       }
+
       const failedProviders = (transcription?.attempts ?? [])
         .filter((item) => item.status !== 'ok' && item.status !== 'ok_after_repair')
         .map((item) => `${item.provider}=${item.status}`)
-      const summaryLines = [
-        `预处理完成：${main}`,
-        pre.notes?.length ? `已做操作：${pre.notes.join('、')}` : '',
-        pieces.length ? `分栏输出 ${pieces.length} 张：${pieces.join('、')}` : '',
-        transcription
-          ? (transcription.parsed
-              ? `第二读者转写（${transcription.provider ?? '未知引擎'}，已结构化${transcription.repaired ? '，经整理重试' : ''}）：` +
-                JSON.stringify(transcription.transcription)
-              : `第二读者**未按 JSON 返回**（${transcription.provider ?? '未知引擎'}，已降级为原文，`
-                + `原文通常仍可用，请按自然语言读）：${String(transcription.raw ?? '').slice(0, 1200)}`)
-          : visionError
-            ? `第二读者不可用（本次转写**完全来自主模型自己读图**，没有独立复核）：${visionError}`
-            : '未做第二读者转写',
-        failedProviders.length ? `第二读者链路：${failedProviders.join('、')}` : '',
-      ].filter(Boolean)
-      void exec
+
+      // 8) summary：首行固定为「必须核对（N 项）」，其余是读图链路的状态
+      const summaryLines = []
+      if (mustConfirm.length) {
+        summaryLines.push(`必须核对（${mustConfirm.length} 项）：`)
+        mustConfirm.forEach((item, index) => {
+          summaryLines.push(`${index + 1}. [${item.severity}] ${item.question}`)
+        })
+      } else {
+        summaryLines.push('必须核对：无')
+      }
+      summaryLines.push(`预处理完成：${main}`)
+      if (pre.notes?.length) summaryLines.push(`已做操作：${pre.notes.join('、')}`)
+      if (pieces.length) summaryLines.push(`分栏输出 ${pieces.length} 张：${pieces.join('、')}`)
+      if (pre.transform?.scale) {
+        summaryLines.push(
+          `坐标换算：主图 ${(pre.transform.out_size ?? []).join('×')}，源图 ${(pre.transform.src_size ?? []).join('×')}（bbox 以主图为基准）`,
+        )
+      }
+
+      if (mode === 'audit') {
+        if (audit && !audit.degraded) {
+          const count = audit.flags?.length ?? 0
+          summaryLines.push(
+            `独立审计（${audit.provider ?? '未知引擎'}）报告 ${count} 个可疑点${count ? '，已并入 must_confirm' : ''}`,
+          )
+        } else {
+          const reason = auditError ?? audit?.warning ?? '审计未返回可用结果'
+          summaryLines.push(`本次无独立审计：${reason}`)
+        }
+      } else if (mode === 'off') {
+        summaryLines.push('未调用弱模型（second_reader=off）：结论完全来自主模型自己读图')
+      } else if (transcription) {
+        summaryLines.push(
+          transcription.parsed
+            ? `第二读者转写（${transcription.provider ?? '未知引擎'}，已结构化${transcription.repaired ? '，经整理重试' : ''}）：`
+              + JSON.stringify(transcription.transcription)
+            : `第二读者**未按 JSON 返回**（${transcription.provider ?? '未知引擎'}，已降级为原文）：`
+              + String(transcription.raw ?? '').slice(0, 1200),
+        )
+      } else if (visionError) {
+        summaryLines.push(`第二读者不可用（本次转写**完全来自主模型自己读图**）：${visionError}`)
+      }
+      if (failedProviders.length) summaryLines.push(`第二读者链路：${failedProviders.join('、')}`)
+
+      summaryLines.push(
+        ocr === null
+          ? 'OCR 白名单：未调用（ocr=off）'
+          : ocr.skipped
+            ? `OCR 白名单：已跳过（${ocr.reason ?? '未安装 tesseract'}）`
+            : `OCR 白名单：${ocr.items?.length ?? 0} 个数字 token（${ocr.engine ?? '未知引擎'}）`,
+      )
+      if (rules?.skipped?.length) summaryLines.push(`规则审计跳过：${rules.skipped.join('；')}`)
+      if (rulesError) summaryLines.push(`规则审计不可用：${rulesError}`)
+      if (annotationPath) summaryLines.push(`证据图：${annotationPath}`)
+      if (annotationNote) summaryLines.push(`证据图未能内联：${annotationNote}`)
+      summaryLines.push('请先核对 must_confirm 与证据图，再引用 quantities；存疑之处向学生复述确认。')
+
       return {
         ok: true,
+        schema_version: 2,
         main,
         outputs: allOutputs,
         pieces,
         orient_sheet: orientSheet?.path ?? null,
         notes: pre.notes ?? [],
+        transform: pre.transform ?? null,
         transcription: transcription ?? null,
-        vision_error: visionError ?? null,
+        vision_error: visionError,
+        audit:
+          audit ??
+          (mode === 'audit'
+            ? { flags: [], unreadable: [], degraded: true, warning: auditError ?? '审计未返回结果' }
+            : {
+                flags: [],
+                unreadable: [],
+                degraded: false,
+                skipped: true,
+                reason: mode === 'off' ? 'second_reader=off' : 'second_reader=transcribe',
+              }),
+        ocr: ocr ?? { ok: false, skipped: true, items: [], reason: 'ocr=off' },
+        rules,
+        must_confirm: mustConfirm,
+        annotation_path: annotationPath,
         image,
         imageNote: note,
-        extraImage,
-        extraImageNote,
+        extraImages,
         summary: summaryLines.join('\n'),
       }
     },

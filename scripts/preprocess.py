@@ -1577,6 +1577,43 @@ def split_pieces(image, split, ctx):
 # --------------------------------------------------------------------------- #
 # 主流程
 # --------------------------------------------------------------------------- #
+def build_transform(pipeline, facts, main_info):
+    """v0.4：记录「源图 → 返回主图」的几何关系。
+
+    bbox 的坐标系是**返回给主模型的 main 图**（方案 5.3）；transform 只是给
+    需要回溯原图坐标的调用方（重投影图注、人工核对）一个可读的换算说明：
+    缩放比、累计显式旋转角度、是否做过透视/去斜校正。
+    """
+    src_size = facts.get("src_size")
+    if main_info and main_info.get("width") and main_info.get("height"):
+        out_size = [main_info["width"], main_info["height"]]
+    else:
+        out_size = facts.get("out_size")
+    rotate = 0.0
+    perspective = False
+    for item in pipeline:
+        name = str(item.get("op") or "")
+        if name == "rotate":
+            try:
+                rotate += float(item.get("degrees") or 0)
+            except Exception:
+                continue
+        elif name in ("perspective", "deskew"):
+            perspective = True
+    scale = None
+    if src_size and out_size and src_size[0] and src_size[1]:
+        scale = [round(out_size[0] / src_size[0], 4), round(out_size[1] / src_size[1], 4)]
+    return {
+        "src_size": src_size,
+        "out_size": out_size,
+        "scale": scale,
+        "rotate": round(rotate, 2),
+        "perspective": perspective,
+        "deskew": facts.get("deskew"),
+        "note": "bbox 以 main 图为坐标系（归一化 0-1，原点左上）；transform 供需要回溯原图坐标时使用",
+    }
+
+
 def run(spec):
     ctx = {"notes": [], "probes": [], "facts": {}, "extra_outputs": [],
            "quantize": "auto"}
@@ -1633,24 +1670,28 @@ def run(spec):
         raise ValueError("无法读取图片 %s：%s" % (src, exc))
 
     ctx["notes"].append("读入 %dx%d（mode=%s）" % (image.width, image.height, image.mode))
-
+    # v0.4：记下源图尺寸，供 transform 换算与重投影核对
+    ctx["facts"]["src_size"] = [image.width, image.height]
     # 供 auto_orient 之类需要在管线中途另存一张辅助图的操作用（如方向候选对照图）
     ctx["out"] = out
     ctx["out_dir"] = out_dir
 
     image = apply_ops(image, pipeline, ctx)
+    ctx["facts"]["out_size"] = [image.width, image.height]
 
     if image.width < 8 or image.height < 8:
         raise ValueError("处理后的图片尺寸异常：%dx%d" % (image.width, image.height))
 
     outputs = []
     main_path = None
+    main_info = None
 
     # 先按 max_side 限制主图，再写文件（没有 out 时不必缩放，避免误导性记录）
     if out:
         main_image = limit_max_side(image, max_side, ctx, "max_side", ctx["notes"])
         info = save_png(main_image, out, quantize_mode)
         outputs.append(info)
+        main_info = info
         main_path = out
         if info["mode"] not in ("RGB", "L", "RGBA"):
             ctx["notes"].append("主图体积偏大，已用 256 色调色板 PNG 压缩以控制体积")
@@ -1673,6 +1714,8 @@ def run(spec):
             outputs.append(info)
         ctx["notes"].append("切块输出目录：%s" % out_dir)
 
+    transform = build_transform(pipeline, ctx["facts"], main_info)
+
     probes = ctx["probes"]
     probe = probes[-1] if probes else None
     return {
@@ -1690,6 +1733,7 @@ def run(spec):
             "max_pixels": MAX_PIXELS,
             "zoom_max_side": ZOOM_MAX_SIDE,
         },
+        "transform": transform,
     }
 
 

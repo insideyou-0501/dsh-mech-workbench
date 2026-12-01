@@ -3,6 +3,46 @@
 本文件记录 dsh-mech-workbench 的版本变更。格式遵循 Keep a Changelog，
 版本号遵循语义化版本（SemVer）。
 
+## [0.4.0] - 2026-12-01
+
+读图链路从「一段转写文本」升级为「图 + 位置证据 + 检查项」。起因是一次真实失效：
+翻拍的平面应力题图，弱视觉模型把斜面上的 50 同时归给 `sigma_y` 与 `tau_xy`，还给出
+`confidence: 1.0`、`low_confidence: []`，工具原样拼进 summary，没有任何报警。
+
+### 新增
+
+- **`mech_read_problem` 的 `must_confirm`**：summary 首行固定为「必须核对（N 项）」，
+  按 high → warn → info 排序并置顶；`must_confirm` 非空时工具描述明确要求不得直接引用
+  `quantities`。
+- **弱模型审计模式 `task=audit`**（`second_reader: "audit"`，新默认）：只出 `flags`
+  （重复值、只有符号、缺箭头、角度歧义），**不出 `given`**；审计失败降级为空 `flags`，
+  不阻断主流程。
+- **`scripts/audit.py`**：确定性规则审计，纯 Python、无模型。重复值归属、空置信、
+  缺证据、缺单位、角度未定、OCR 数字双向差集；所有规则带 `severity`，只提示不阻断。
+- **`scripts/reproject.py`**：把 bbox 画回主图生成「证据图」（`annotation_path`），
+  绿=高置信、黄=角度/低置信、橙=无箭头、红=规则报可疑；多张图内联进同一次结果。
+- **`scripts/ocr_whitelist.py`**（可选）：tesseract / pytesseract 的 word 级数字白名单，
+  缺失时 `skipped: true` 并说明。
+- **`task=ocr_local`**：给弱模型的最小任务（只读一块区域的文字），用于低置信区域二次确认。
+- **`preprocess.py` 返回 `transform`**：源图/主图尺寸、缩放、累计旋转、是否透视校正，
+  说明 bbox 以返回给主模型的 `main` 图为坐标系。
+- 新增参数：`audit_provider`、`ocr`（`auto`/`on`/`off`）、`annotation`、`questions`；
+  `second_reader` 支持 `off`/`audit`/`transcribe`（`true`→`transcribe`、`false`→`off` 兼容旧写法）。
+- 自测：`test/verify_v04.py`、`test/verify_vision_degrade.py`、`test/verify_index_v04.mjs`，
+  已并入 `test/run_all.py`。
+
+### 变更
+
+- `mech_read_problem` 返回结构升级到 v2（`schema_version: 2`）：`audit`、`ocr`、`rules`、
+  `must_confirm`、`annotation_path`、`transform`、`extraImages`；旧字段全部保留。
+- `second_reader` 默认由 `true` 改为 `"audit"`：弱模型从「第二答题者」变成「举手的审计员」。
+- 重复值规则排除同词根符号（`R_A`/`R_B`、`sigma_x`/`sigma_y`）—— 同一物理量的不同分量
+  同值不是归属错误，否则干净题图会被误报为 high。
+
+### 回滚
+
+把调用改成 `second_reader: "transcribe"` + `annotation: false` 即回到 0.3.x 的读图行为。
+
 ## [0.3.0] - 2026-10-25
 
 ### 新增

@@ -39,7 +39,7 @@ git clone git@github.com:insideyou-0501/dsh-mech-workbench.git
 
 | 工具 | 作用 | 关键输入 |
 |---|---|---|
-| `mech_read_problem` | 题目照片预处理（转正/去斜/透视/二值化/一页多题分栏…共 17 种算子）+ 可选独立视觉模型第二次转写 | `image`、`ops`、`split`、`second_reader` |
+| `mech_read_problem` | 题目照片预处理（17 种算子）+ **审计**（弱模型只报可疑点、不出结论）+ 规则审计 + bbox 证据图 + `must_confirm` 检查项 | `image`、`ops`、`split`、`second_reader`、`ocr`、`annotation` |
 | `mech_verify_reading` | 把转写渲染成图与原图并排输出，做**读题自检**（发图前必做） | `original`、`transcription` |
 | `mech_analyze` | 静定反力、N/Q/M/T 分布与极值、截面几何、应力、8 项独立校核 | `spec`（见下） |
 | `mech_diagram` | 力学标准图（轴力/剪力/弯矩/扭矩/应力分布/莫尔圆/挠曲线），`panels` 多图共享 x 轴 | `spec` |
@@ -51,6 +51,44 @@ git clone git@github.com:insideyou-0501/dsh-mech-workbench.git
 
 配套随包技能 4 个：`engineering-problem-solving`（总控流程与硬关卡）、`problem-image-reading`（读图规范）、
 `engineering-visualization`（可视化规范）、`engineering-mechanics`（力学符号约定与常见陷阱）。
+
+## v0.4 读图链路（图 + 位置证据 + 检查项）
+
+v0.3 的第二个读者是「另一个答题者」：它输出完整题面（含 `given`），读错就直接污染答案。
+真实踩过一次——翻拍的平面应力题图，`glm-4v-flash` 把斜面上的 50 同时归给 `sigma_y` 与 `tau_xy`，
+还给出 `confidence: 1.0`、`low_confidence: []`，工具原样拼进 summary，没有任何报警。
+
+v0.4 把这段链路改成「主模型主读、弱模型审计、证据化、must_confirm」：
+
+| 环节 | 谁来做 | 产物 |
+|---|---|---|
+| 预处理 | `preprocess.py` | `main` 图 + `transform`（源图/主图尺寸、缩放、旋转、是否透视校正） |
+| 审计 | 弱视觉模型 `vision.py task=audit` | 只有 `flags`：重复值、只有符号、缺箭头、角度歧义；**不出 `given`** |
+| 规则审计 | `audit.py`（纯 Python，无模型） | 重复值归属、空置信、缺证据、缺单位、角度未定、OCR 数字双向差集 |
+| 证据图 | `reproject.py` | `annotation_path`：把每个 bbox 画回 `main`；绿=高置信、黄=角度、橙=无箭头、红=可疑 |
+| 检查项 | `index.js` | `must_confirm`（high → warn → info），summary 首行固定「必须核对（N 项）」 |
+| 交叉核对 | `ocr_whitelist.py`（可选） | tesseract / pytesseract 的 word 级数字白名单；缺失自动跳过 |
+
+调用约定（也写进工具描述）：
+
+1. 先看 `must_confirm` 与 `annotation_path` 指向的证据图，逐项确认后再解题；
+2. `must_confirm` 非空时**不得**直接引用任何 `quantities`；
+3. 拿不准的数值向学生复述确认，不要用「看起来像」的值补全。
+
+参数变化：
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `second_reader` | `"audit"` | `off` / `audit` / `transcribe`；旧写法 `true`→`transcribe`、`false`→`off` |
+| `audit_provider` | 自动 | 指定审计引擎（`zhipu-glm` 等） |
+| `ocr` | `"auto"` | `auto` / `on` / `off`；缺 tesseract 自动跳过 |
+| `annotation` | `true` | 是否生成 bbox 证据图 |
+| `questions` | 内置 6 条 | 自定义审计问题清单（字符串数组） |
+
+返回值 v2（旧字段全部保留）：`schema_version`、`transcription`、`audit`、`ocr`、`rules`、
+`must_confirm`、`annotation_path`、`transform`、`extraImages`、`summary`。
+
+> 回滚：`second_reader: "transcribe"` + `annotation: false` 即回到 0.3.x 的读图行为。
 
 ## 通用性原则（改代码前先看这条）
 
@@ -107,6 +145,9 @@ python mech-workbench/test/figure_cases.py --force-backend pillow  # 同一批�
 python mech-workbench/test/viz_cases.py                      # 图元/标注（两个解释器各 10 例）
 python mech-workbench/test/reading_cases.py                  # 预处理与分栏（60 例）
 python mech-workbench/test/cases/verify_cases.py <out_dir>    # 渲染产物程序化自检（缺字形/版式/亮度）
+python mech-workbench/test/verify_v04.py                      # v0.4 新脚本（audit / reproject / OCR 降级，26 项）
+python mech-workbench/test/verify_vision_degrade.py           # vision.py 的无 key 降级路径
+node mech-workbench/test/verify_index_v04.mjs                 # v0.4 Node 层（归一 / must_confirm / 端到端，37 项）
 ```
 
 当前状态：**25/25、10/10、43/43 + 43/43、28/28 × 3（matplotlib / Pillow / 纯 Pillow 解释器）、
@@ -134,7 +175,10 @@ scripts/presets.py  学科预设 → 通用系列的**数据化**展开（力学
 scripts/analyze.py  静定反力/内力/截面/应力 + 校核
 scripts/annotate.py 原图讲解式标注（框/圈/箭头/尺寸线/放大/网格）
 scripts/preprocess.py  照片预处理（17 种算子）与一页多题分栏
-scripts/vision.py   视觉引擎故障转移链（含 --doctor 自检）
+scripts/vision.py   视觉引擎故障转移链（transcribe / audit / ocr_local 三种 task，含 --doctor 自检）
+scripts/audit.py    确定性规则审计（重复值 / 空置信 / 缺证据 / 缺单位 / 角度 / OCR 差集）
+scripts/reproject.py 把 bbox 画回主图的「证据图」
+scripts/ocr_whitelist.py OCR 数字白名单（tesseract / pytesseract，可选）
 scripts/render_math.py 转写回渲染对照图
 skills/*/SKILL.md   4 个随包技能
 .pylibs/            随包 sympy + mpmath（自包含，保证可移植）
@@ -152,5 +196,15 @@ skills/*/SKILL.md   4 个随包技能
    全正弯矩图不再跨负值区）；装了 matplotlib 就优先走 matplotlib，两条路径都不静默丢系列类型。
 7. `test/cases/verify_cases.py` 的**版式检查期望名已过期**（沿用旧用例名 `p1/p3/p4 + pieces`），
    当前会如实报告"未覆盖任何文件"；缺字形(tofu)检查仍然有效。
+8. OCR 白名单是**可选增强**：没装 tesseract / pytesseract 时 `ocr.skipped` 为 true，
+   差集规则整条跳过并在 summary 如实说明，不影响其余审计与读图。
 
 更详细的交接与验证记录见 [HANDOFF.md](HANDOFF.md)。
+
+## 变更记录
+
+- **0.4.0**（2026-12-01）：读图链路升级为「图 + 位置证据 + 检查项」。新增 `scripts/audit.py`、
+  `scripts/reproject.py`、`scripts/ocr_whitelist.py`；`vision.py` 增加 `task=audit` / `task=ocr_local`；
+  `mech_read_problem` 默认 `second_reader: "audit"`，新增 `must_confirm` / `annotation_path` /
+  `transform` / `extraImages` 与 v2 返回结构；`preprocess.py` 返回 `transform`。
+- **0.3.1**：上一版的稳定版本。

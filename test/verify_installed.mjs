@@ -19,7 +19,7 @@
  *   node test/verify_installed.mjs <安装副本目录>
  * 环境变量：VERIFY_WORKSPACE（输出目录）、VERIFY_ASSETS（测试素材目录）。
  */
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -27,12 +27,44 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = dirname(HERE)
 
-/** 按 desired.json 找当前 live 代次里的安装副本。 */
+/**
+ * 找当前安装副本。
+ *
+ * 优先解析 profile 的 `node_modules/dsh-mech-workbench`（它指向 live 代次），因为
+ * `desired.json` 里可能登记着别的插件（曾经因此拼成 zh_pro 的目录而误报“找不到”）；
+ * 其次在 live 下按本插件的最新代次目录找；最后才回退到 desired.json。
+ */
 function discoverInstalled() {
   const generations = join(
     process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'),
     'dsh-desktop', 'harness', 'profiles', '.generations',
   )
+  const profiles = dirname(generations)
+
+  for (const profile of ['desktop', 'web']) {
+    const linked = join(profiles, profile, 'node_modules', 'dsh-mech-workbench')
+    try {
+      if (existsSync(linked)) return realpathSync(linked)
+    } catch {
+      /* 链接不可解析就继续找 */
+    }
+  }
+
+  const live = join(generations, 'live')
+  try {
+    let best = null
+    for (const entry of readdirSync(live, { withFileTypes: true })) {
+      if (!entry.name.startsWith('dsh-mech-workbench+')) continue
+      const candidate = join(live, entry.name, 'node_modules', 'dsh-mech-workbench')
+      if (!existsSync(candidate)) continue
+      const mtime = statSync(candidate).mtimeMs
+      if (!best || mtime > best.mtime) best = { candidate, mtime }
+    }
+    if (best) return best.candidate
+  } catch {
+    /* live 目录不存在 */
+  }
+
   let name
   try {
     const desired = JSON.parse(readFileSync(join(generations, 'desired.json'), 'utf8'))
